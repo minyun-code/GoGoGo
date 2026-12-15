@@ -30,27 +30,38 @@ import com.zcshou.utils.GoUtils;
 import java.util.ArrayList;
 
 public class WelcomeActivity extends AppCompatActivity {
-    private static SharedPreferences preferences;
     private static final String KEY_ACCEPT_AGREEMENT = "KEY_ACCEPT_AGREEMENT";
     private static final String KEY_ACCEPT_PRIVACY = "KEY_ACCEPT_PRIVACY";
+    private static final String KEY_ONBOARDING_COMPLETE = "KEY_ONBOARDING_COMPLETE";
 
-    private static boolean isPermission = false;
     private static final int SDK_PERMISSION_REQUEST = 127;
-    private static final ArrayList<String> ReqPermissions = new ArrayList<>();
 
+    private SharedPreferences preferences;
     private CheckBox checkBox;
-    private Boolean mAgreement;
-    private Boolean mPrivacy;
+    private boolean mAgreement;
+    private boolean mPrivacy;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        setContentView(R.layout.activity_welcome);
-
         // 生成默认参数的值（一定要尽可能早的调用，因为后续有些界面可能需要使用参数）
         PreferenceManager.setDefaultValues(this, R.xml.preferences_main, false);
 
+        preferences = getSharedPreferences(KEY_ACCEPT_AGREEMENT, MODE_PRIVATE);
+        mPrivacy = preferences.getBoolean(KEY_ACCEPT_PRIVACY, false);
+        mAgreement = preferences.getBoolean(KEY_ACCEPT_AGREEMENT, false);
+        if (!preferences.contains(KEY_ONBOARDING_COMPLETE)) {
+            // 旧版本已接受协议并授予定位权限的用户可直接进入主页面。
+            boolean previouslyOnboarded = mAgreement && mPrivacy && hasPreciseLocationPermission();
+            preferences.edit().putBoolean(KEY_ONBOARDING_COMPLETE, previouslyOnboarded).apply();
+        }
+        if (preferences.getBoolean(KEY_ONBOARDING_COMPLETE, false)) {
+            openMainActivity();
+            return;
+        }
+
+        setContentView(R.layout.activity_welcome);
         Button startBtn = findViewById(R.id.startButton);
         startBtn.setOnClickListener(v -> startMainActivity());
 
@@ -79,26 +90,21 @@ public class WelcomeActivity extends AppCompatActivity {
 
     @Override
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
-        if (requestCode == SDK_PERMISSION_REQUEST) {
-            for (int i = 0; i < ReqPermissions.size(); i++) {
-                if (grantResults[i] != PackageManager.PERMISSION_GRANTED) {
-                    GoUtils.DisplayToast(this, getResources().getString(R.string.app_error_permission));
-                    return;
-                }
-            }
-            isPermission = true;
-        }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == SDK_PERMISSION_REQUEST && !hasPreciseLocationPermission()) {
+            GoUtils.DisplayToast(this, getString(R.string.app_error_permission));
+        }
+    }
+
+    private boolean hasPreciseLocationPermission() {
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
     private void checkDefaultPermissions() {
-        // 定位精确位置
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            ReqPermissions.add(Manifest.permission.ACCESS_FINE_LOCATION);
-        }
-
-        if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            ReqPermissions.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        ArrayList<String> requestedPermissions = new ArrayList<>();
+        if (!hasPreciseLocationPermission()) {
+            requestedPermissions.add(Manifest.permission.ACCESS_FINE_LOCATION);
+            requestedPermissions.add(Manifest.permission.ACCESS_COARSE_LOCATION);
         }
 
         /*
@@ -106,18 +112,16 @@ public class WelcomeActivity extends AppCompatActivity {
          */
         // 读写权限
         if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-            ReqPermissions.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+            requestedPermissions.add(Manifest.permission.READ_EXTERNAL_STORAGE);
         }
 
         // 读取电话状态权限
         if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
-            ReqPermissions.add(Manifest.permission.READ_PHONE_STATE);
+            requestedPermissions.add(Manifest.permission.READ_PHONE_STATE);
         }
 
-        if (ReqPermissions.isEmpty()) {
-            isPermission = true;
-        } else {
-            requestPermissions(ReqPermissions.toArray(new String[0]), SDK_PERMISSION_REQUEST);
+        if (!requestedPermissions.isEmpty()) {
+            requestPermissions(requestedPermissions.toArray(new String[0]), SDK_PERMISSION_REQUEST);
         }
     }
 
@@ -137,13 +141,17 @@ public class WelcomeActivity extends AppCompatActivity {
             return;
         }
 
-        if (isPermission) {
-            Intent intent = new Intent(WelcomeActivity.this, MainActivity.class);
-            startActivity(intent);
-            WelcomeActivity.this.finish();
+        if (hasPreciseLocationPermission()) {
+            preferences.edit().putBoolean(KEY_ONBOARDING_COMPLETE, true).apply();
+            openMainActivity();
         } else {
             checkDefaultPermissions();
         }
+    }
+
+    private void openMainActivity() {
+        startActivity(new Intent(this, MainActivity.class));
+        finish();
     }
 
     private void doAcceptation() {
@@ -236,10 +244,6 @@ public class WelcomeActivity extends AppCompatActivity {
 
     @SuppressLint("ClickableViewAccessibility")
     private void checkAgreementAndPrivacy() {
-        preferences = getSharedPreferences(KEY_ACCEPT_AGREEMENT, MODE_PRIVATE);
-        mPrivacy = preferences.getBoolean(KEY_ACCEPT_PRIVACY, false);
-        mAgreement = preferences.getBoolean(KEY_ACCEPT_AGREEMENT, false);
-
         checkBox = findViewById(R.id.check_agreement);
         // 拦截 CheckBox 的点击事件
         checkBox.setOnTouchListener((v, event) -> {

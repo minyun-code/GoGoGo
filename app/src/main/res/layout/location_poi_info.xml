@@ -77,6 +77,19 @@
             android:src="@drawable/ic_save"
             app:tint="@color/favorite" />
 
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/poi_set_key_point"
+            style="@style/Widget.AppCompat.Button.Borderless"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="2"
+            android:minWidth="0dp"
+            android:paddingHorizontal="4dp"
+            android:text="@string/key_point_set"
+            android:textAllCaps="false"
+            android:textColor="@color/colorPrimary"
+            android:textSize="14sp" />
+
         <ImageButton
             android:id="@+id/poi_copy"
             android:layout_width="0dp"
