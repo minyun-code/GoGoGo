@@ -4,10 +4,12 @@ import android.app.DownloadManager;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
@@ -16,7 +18,12 @@ import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -38,6 +45,8 @@ import android.widget.SimpleAdapter;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.ActionBarDrawerToggle;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.widget.SearchView;
@@ -94,6 +103,10 @@ import com.zcshou.utils.ShareUtils;
 import com.zcshou.utils.GoUtils;
 import com.zcshou.utils.MapUtils;
 import com.zcshou.utils.MapSearchUtils;
+import com.zcshou.utils.InputUtils;
+import com.zcshou.utils.VersionUtils;
+import com.zcshou.utils.LocationResultPolicy;
+import com.zcshou.utils.MockLocationEngine;
 
 import com.elvishew.xlog.XLog;
 
@@ -125,7 +138,9 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
     public static String mCurrentCity = null;
     private MapView mMapView;
     private static BaiduMap mBaiduMap = null;
-    private static LatLng mMarkLatLngMap = new LatLng(36.547743718042415, 117.07018449827267); // 当前标记的地图点
+    private static LatLng mMarkLatLngMap; // User selection, never a default location.
+    private static LatLng mOriginalMapPoint;
+    private static double[] mOriginalWgs84;
     private static String mMarkName = null;
     private GeoCoder mGeoCoder;
     private View mPoiView;
@@ -138,11 +153,37 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
     private final float[] mDirectionValues = new float[3];//模拟方向传感器的数据（原始数据为弧度）
     /************** 定位 *****************/
     private LocationClient mLocClient = null;
+    private BDAbstractLocationListener mLocationListener;
     private double mCurrentLat = 0.0;       // 当前位置的百度纬度
     private double mCurrentLon = 0.0;       // 当前位置的百度经度
     private float mCurrentDirection = 0.0f;
     private boolean isFirstLoc = true; // 是否首次定位
     private boolean isMockServStart = false;
+    private boolean isMockServStarting;
+    private boolean mResumed;
+    private boolean mHasValidLocation;
+    private float mCurrentAccuracy;
+    private int mLocationRetries;
+    private boolean mLocationRetryScheduled;
+    private int mLastLocationError = -1;
+    private long mLastLocationErrorTime;
+    private long mPendingRequestId;
+    private LatLng mPendingMapPoint;
+    private double[] mPendingWgs84;
+    private String mPendingName;
+    private boolean mPendingStart;
+    private boolean mPendingKeyPoint;
+    private final Handler mLocationUiHandler = new Handler(Looper.getMainLooper());
+    private final ServiceGo.Listener mServiceListener = this::onLocationSessionChanged;
+    private final Runnable mLocationRetry = () -> {
+        mLocationRetryScheduled = false;
+        if (mResumed && !ServiceGo.isActive() && mLocClient != null && GoUtils.hasLocationPermission(this)) {
+            mLocClient.requestLocation();
+        }
+    };
+    private boolean isServiceBound;
+    private ServiceGo.ServiceGoBinder mServiceBinder;
+    private ServiceConnection mConnection;
     private FloatingActionButton mButtonStart;
     /*============================== 历史记录 相关 ==============================*/
     private SQLiteDatabase mLocationHistoryDB;
@@ -157,9 +198,23 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
     private SuggestionSearch mSuggestionSearch;
     /*============================== 更新 相关 ==============================*/
     private DownloadManager mDownloadManager = null;
-    private long mDownloadId;
+    private static final String UPDATE_DOWNLOAD_ID = "update_download_id";
+    private static final String UPDATE_DOWNLOAD_FILENAME = "update_download_filename";
+    private long mDownloadId = -1;
     private BroadcastReceiver mDownloadBdRcv;
     private String mUpdateFilename;
+    private boolean mUpdateCheckInFlight;
+    private android.app.AlertDialog mUpdateDialog;
+    private boolean mInstallPermissionPending;
+    private final ActivityResultLauncher<Intent> mInstallPermissionLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(), result -> {
+                mInstallPermissionPending = false;
+                if (getPackageManager().canRequestPackageInstalls()) {
+                    installNewVersion();
+                } else {
+                    GoUtils.DisplayToast(this, getString(R.string.update_install_permission_required));
+                }
+            });
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -191,35 +246,140 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
 
         initGoBtn();
 
+        mConnection = new ServiceConnection() {
+            @Override
+            public void onServiceConnected(ComponentName name, IBinder service) {
+                mServiceBinder = (ServiceGo.ServiceGoBinder) service;
+                mServiceBinder.setListener(mServiceListener);
+            }
+
+            @Override
+            public void onServiceDisconnected(ComponentName name) {
+                mServiceBinder = null;
+                isMockServStart = false;
+                isMockServStarting = false;
+                clearPendingPosition();
+                mButtonStart.setImageResource(R.drawable.ic_position);
+                updateRealLocationLifecycle();
+            }
+
+            @Override
+            public void onBindingDied(ComponentName name) {
+                releaseServiceBinding();
+                isMockServStart = isMockServStarting = false;
+                clearPendingPosition();
+                mButtonStart.setImageResource(R.drawable.ic_position);
+                updateRealLocationLifecycle();
+            }
+
+            @Override
+            public void onNullBinding(ComponentName name) {
+                onBindingDied(name);
+            }
+        };
+
         initStoreHistory();
 
         initSearchView();
 
         initUpdateVersion();
+        restoreLocationState(savedInstanceState);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (!isServiceBound && ServiceGo.isActive()) {
+            isMockServStarting = true;
+            isServiceBound = bindService(new Intent(this, ServiceGo.class), mConnection, 0);
+            if (!isServiceBound) {
+                isMockServStarting = false;
+                clearPendingPosition();
+            }
+        } else if (!isServiceBound && !ServiceGo.isActive()) {
+            isMockServStart = isMockServStarting = false;
+            clearPendingPosition();
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(@NonNull Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean("location_valid", mHasValidLocation);
+        state.putDouble("current_lat", mCurrentLat);
+        state.putDouble("current_lon", mCurrentLon);
+        state.putFloat("current_accuracy", mCurrentAccuracy);
+        if (mPendingMapPoint != null && mPendingWgs84 != null) {
+            state.putLong("position_request", mPendingRequestId);
+            state.putDouble("pending_map_lat", mPendingMapPoint.latitude);
+            state.putDouble("pending_map_lon", mPendingMapPoint.longitude);
+            state.putDoubleArray("pending_wgs", mPendingWgs84);
+            state.putString("pending_name", mPendingName);
+            state.putBoolean("pending_start", mPendingStart);
+            state.putBoolean("pending_key_point", mPendingKeyPoint);
+        }
+    }
+
+    private void restoreLocationState(Bundle state) {
+        if (state == null) {
+            return;
+        }
+        mHasValidLocation = state.getBoolean("location_valid");
+        mCurrentLat = state.getDouble("current_lat");
+        mCurrentLon = state.getDouble("current_lon");
+        mCurrentAccuracy = state.getFloat("current_accuracy");
+        mPendingRequestId = state.getLong("position_request");
+        if (mPendingRequestId != 0) {
+            mPendingMapPoint = new LatLng(state.getDouble("pending_map_lat"), state.getDouble("pending_map_lon"));
+            mPendingWgs84 = state.getDoubleArray("pending_wgs");
+            mPendingName = state.getString("pending_name");
+            mPendingStart = state.getBoolean("pending_start");
+            mPendingKeyPoint = state.getBoolean("pending_key_point");
+        }
+        if (mHasValidLocation) {
+            isFirstLoc = false;
+            mBaiduMap.setMapStatus(MapStatusUpdateFactory.newLatLng(new LatLng(mCurrentLat, mCurrentLon)));
+        }
     }
 
     @Override
     protected void onPause() {
         XLog.i("MainActivity: onPause");
+        mResumed = false;
+        updateRealLocationLifecycle();
         mMapView.onPause();
-        mSensorManager.unregisterListener(this);
+        if (mSensorManager != null) {
+            mSensorManager.unregisterListener(this);
+        }
         super.onPause();
     }
 
     @Override
     protected void onResume() {
         XLog.i("MainActivity: onResume");
-        mMapView.onResume();
-        mSensorManager.registerListener(this, mSensorAccelerometer, SensorManager.SENSOR_DELAY_UI);
-        mSensorManager.registerListener(this, mSensorMagnetic, SensorManager.SENSOR_DELAY_UI);
         super.onResume();
+        mResumed = true;
+        mMapView.onResume();
+        if (mSensorManager != null) {
+            if (mSensorAccelerometer != null) {
+                mSensorManager.registerListener(this, mSensorAccelerometer, SensorManager.SENSOR_DELAY_UI);
+            }
+            if (mSensorMagnetic != null) {
+                mSensorManager.registerListener(this, mSensorMagnetic, SensorManager.SENSOR_DELAY_UI);
+            }
+        }
+        if (mServiceBinder != null) {
+            onLocationSessionChanged(mServiceBinder.getSnapshot());
+        }
+        updateRealLocationLifecycle();
     }
 
     @Override
     protected void onStop() {
         XLog.i("MainActivity: onStop");
-        //取消注册传感器监听
-        mSensorManager.unregisterListener(this);
+        if (mSensorManager != null) {
+            mSensorManager.unregisterListener(this);
+        }
         super.onStop();
     }
 
@@ -227,31 +387,49 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
     protected void onDestroy() {
         XLog.i("MainActivity: onDestroy");
 
-        if (isMockServStart) {
-            Intent serviceGoIntent = new Intent(MainActivity.this, ServiceGo.class);
-            stopService(serviceGoIntent);
+        // The started service owns the session; destroying/recreating a screen only detaches it.
+        releaseServiceBinding();
+        mLocationUiHandler.removeCallbacksAndMessages(null);
+        if (mDownloadBdRcv != null) {
+            unregisterReceiver(mDownloadBdRcv);
         }
-        unregisterReceiver(mDownloadBdRcv);
+        mOkHttpClient.dispatcher().cancelAll();
+        if (mUpdateDialog != null) {
+            mUpdateDialog.dismiss();
+        }
 
-        mSensorManager.unregisterListener(this);
+        if (mSensorManager != null) {
+            mSensorManager.unregisterListener(this);
+        }
 
         // 退出时销毁定位
         if (mLocClient != null) {
             mLocClient.stop();
+            if (mLocationListener != null) {
+                mLocClient.unRegisterLocationListener(mLocationListener);
+            }
         }
         // 关闭定位图层
         mBaiduMap.setMyLocationEnabled(false);
         mMapView.onDestroy();
+        mMapView = null;
+        mBaiduMap = null;
         if (mGeoCoder != null) {
             mGeoCoder.destroy();
         }
 
         //poi search destroy
-        mSuggestionSearch.destroy();
+        if (mSuggestionSearch != null) {
+            mSuggestionSearch.destroy();
+        }
 
         //close db
-        mLocationHistoryDB.close();
-        mSearchHistoryDB.close();
+        if (mLocationHistoryDB != null) {
+            mLocationHistoryDB.close();
+        }
+        if (mSearchHistoryDB != null) {
+            mSearchHistoryDB.close();
+        }
 
         super.onDestroy();
     }
@@ -377,6 +555,9 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
 
     @Override
     public void onSensorChanged(SensorEvent sensorEvent) {
+        if (ServiceGo.isActive()) {
+            return;
+        }
         if(sensorEvent.sensor.getType() == Sensor.TYPE_ACCELEROMETER){
             mAccValues = sensorEvent.values;
         }
@@ -453,6 +634,8 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
         mBaiduMap = mMapView.getMap();
         mBaiduMap.setMapType(BaiduMap.MAP_TYPE_NORMAL);
         mBaiduMap.setMyLocationEnabled(true);
+        mBaiduMap.setMyLocationConfiguration(new MyLocationConfiguration(
+                MyLocationConfiguration.LocationMode.NORMAL, true, null));
         mBaiduMap.setOnMapTouchListener(event -> {
 
         });
@@ -554,7 +737,13 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
 
             @Override
             public void onGetReverseGeoCodeResult(ReverseGeoCodeResult reverseGeoCodeResult) {
-                if (reverseGeoCodeResult == null || reverseGeoCodeResult.error != SearchResult.ERRORNO.NO_ERROR) {
+                if (isDestroyed() || mBaiduMap == null || mMarkLatLngMap == null
+                        || reverseGeoCodeResult == null || reverseGeoCodeResult.getLocation() == null
+                        || Math.abs(reverseGeoCodeResult.getLocation().latitude - mMarkLatLngMap.latitude) > 1e-6
+                        || Math.abs(reverseGeoCodeResult.getLocation().longitude - mMarkLatLngMap.longitude) > 1e-6) {
+                    return;
+                }
+                if (reverseGeoCodeResult.error != SearchResult.ERRORNO.NO_ERROR) {
                     XLog.i("逆地理位置失败!");
                     return;
                 }
@@ -589,43 +778,10 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
         try {
             // 定位初始化
             mLocClient = new LocationClient(this);
-            mLocClient.registerLocationListener(new BDAbstractLocationListener() {
+            mLocationListener = new BDAbstractLocationListener() {
                 @Override
-                public void onReceiveLocation(BDLocation bdLocation) {
-                    if (bdLocation == null || mMapView == null) {// mapview 销毁后不在处理新接收的位置
-                        return;
-                    }
-
-                    if (!TextUtils.isEmpty(bdLocation.getCity())) {
-                        mCurrentCity = bdLocation.getCity();
-                    }
-                    mCurrentLat = bdLocation.getLatitude();
-                    mCurrentLon = bdLocation.getLongitude();
-                    MyLocationData locData = new MyLocationData.Builder()
-                            .accuracy(bdLocation.getRadius())
-                            .direction(mCurrentDirection)// 此处设置开发者获取到的方向信息，顺时针0-360
-                            .latitude(bdLocation.getLatitude())
-                            .longitude(bdLocation.getLongitude()).build();
-                    mBaiduMap.setMyLocationData(locData);
-                    MyLocationConfiguration configuration = new MyLocationConfiguration(MyLocationConfiguration.LocationMode.NORMAL, true, null);
-                    mBaiduMap.setMyLocationConfiguration(configuration);
-
-                    /* 如果出现错误，则需要重新请求位置 */
-                    int err = bdLocation.getLocType();
-                    if (err == BDLocation.TypeCriteriaException || err == BDLocation.TypeNetWorkException) {
-                        mLocClient.requestLocation();   /* 请求位置 */
-                    } else {
-                        if (isFirstLoc) {
-                            isFirstLoc = false;
-                            // 这里记录百度地图返回的位置
-                            mMarkLatLngMap = new LatLng(bdLocation.getLatitude(), bdLocation.getLongitude());
-                            MapStatus.Builder builder = new MapStatus.Builder();
-                            builder.target(mMarkLatLngMap).zoom(18.0f);
-                            mBaiduMap.animateMapStatus(MapStatusUpdateFactory.newMapStatus(builder.build()));
-
-                            XLog.i("First Baidu LatLng: " + mMarkLatLngMap);
-                        }
-                    }
+                public void onReceiveLocation(BDLocation location) {
+                    mLocationUiHandler.post(() -> receiveRealLocation(location));
                 }
                 /**
                  * 错误的状态码
@@ -641,14 +797,87 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
                 public void onLocDiagnosticMessage(int locType, int diagnosticType, String diagnosticMessage) {
                     XLog.i("Baidu ERROR: " + locType + "-" + diagnosticType + "-" + diagnosticMessage);
                 }
-            });
+            };
+            mLocClient.registerLocationListener(mLocationListener);
             LocationClientOption locationOption = getLocationClientOption();
             //需将配置好的LocationClientOption对象，通过setLocOption方法传递给LocationClient对象使用
             mLocClient.setLocOption(locationOption);
-            //开始定位
-            mLocClient.start();
         } catch (Exception e) {
-            XLog.e("ERROR: initMapLocation");
+            XLog.e("Failed to initialize real location client", e);
+        }
+    }
+
+    private void updateRealLocationLifecycle() {
+        mLocationUiHandler.removeCallbacks(mLocationRetry);
+        mLocationRetryScheduled = false;
+        if (mLocClient == null) {
+            return;
+        }
+        boolean shouldLocate = mResumed && !ServiceGo.isActive() && !isMockServStarting
+                && GoUtils.hasLocationPermission(this) && GoUtils.isGpsOpened(this);
+        if (shouldLocate) {
+            if (!mLocClient.isStarted()) {
+                mLocationRetries = 0;
+                mLocClient.start();
+            }
+        } else {
+            if (mLocClient.isStarted()) {
+                mLocClient.stop();
+            }
+        }
+    }
+
+    private void receiveRealLocation(BDLocation location) {
+        if (location == null || !mResumed || isDestroyed() || mMapView == null
+                || ServiceGo.isActive() || isMockServStarting) {
+            return;
+        }
+        int type = location.getLocType();
+        if (!LocationResultPolicy.isUsable(type, location.getLongitude(), location.getLatitude(), location.getRadius())) {
+            long delay = LocationResultPolicy.retryDelayMillis(type, mLocationRetries);
+            if (delay >= 0 && !mLocationRetryScheduled) {
+                mLocationRetries++;
+                mLocationRetryScheduled = true;
+                mLocationUiHandler.postDelayed(mLocationRetry, delay);
+            }
+            long now = SystemClock.elapsedRealtime();
+            if (type != mLastLocationError || now - mLastLocationErrorTime > 30000) {
+                mLastLocationError = type;
+                mLastLocationErrorTime = now;
+                int message = type == 505 || type == 506 ? R.string.app_location_key_error
+                        : type == 70 || type == 71 ? R.string.app_error_permission
+                        : type == 69 ? R.string.app_error_gps : R.string.app_location_failed;
+                GoUtils.DisplayToast(this, getString(message, type));
+            }
+            return;
+        }
+        mLocationUiHandler.removeCallbacks(mLocationRetry);
+        mLocationRetries = 0;
+        mLocationRetryScheduled = false;
+        mLastLocationError = -1;
+        if (!TextUtils.isEmpty(location.getCity())) {
+            mCurrentCity = location.getCity();
+        }
+        mCurrentLat = location.getLatitude();
+        mCurrentLon = location.getLongitude();
+        mCurrentAccuracy = location.getRadius();
+        mHasValidLocation = true;
+        renderCurrentLocation();
+        if (isFirstLoc) {
+            isFirstLoc = false;
+            // A delayed first fix must not replace a manually selected destination.
+            if (mMarkLatLngMap == null) {
+                mMarkLatLngMap = new LatLng(mCurrentLat, mCurrentLon);
+                mBaiduMap.animateMapStatus(MapStatusUpdateFactory.newLatLngZoom(mMarkLatLngMap, 18.0f));
+            }
+        }
+    }
+
+    private void renderCurrentLocation() {
+        if (mResumed && mHasValidLocation && mBaiduMap != null) {
+            mBaiduMap.setMyLocationData(new MyLocationData.Builder()
+                    .latitude(mCurrentLat).longitude(mCurrentLon)
+                    .accuracy(mCurrentAccuracy).direction(mCurrentDirection).build());
         }
     }
 
@@ -660,13 +889,13 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
         //可选，默认gcj02，设置返回的定位结果坐标系，如果配合百度地图使用，建议设置为bd09ll;
         locationOption.setCoorType("bd09ll");
         //可选，默认0，即仅定位一次，设置发起连续定位请求的间隔需要大于等于1000ms才是有效的
-        locationOption.setScanSpan(1000);
+        locationOption.setScanSpan(5000);
         //可选，设置是否需要地址信息，默认不需要
         locationOption.setIsNeedAddress(true);
         //可选，设置是否需要设备方向结果
         locationOption.setNeedDeviceDirect(false);
         //可选，默认false，设置是否当gps有效时按照1S1次频率输出GPS结果
-        locationOption.setLocationNotify(true);
+        locationOption.setLocationNotify(false);
         //可选，默认true，定位SDK内部是一个SERVICE，并放到了独立进程，设置是否在stop的时候杀死这个进程，默认不杀死
         locationOption.setIgnoreKillProcess(true);
         //可选，默认false，设置是否需要位置语义化结果，可以在BDLocation.getLocationDescribe里得到，结果类似于“在北京天安门附近”
@@ -722,37 +951,31 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
 
             Button btnGo = view.findViewById(R.id.input_position_ok);
             btnGo.setOnClickListener(v2 -> {
-                String dialog_lng_str = dialog_lng.getText().toString();
-                String dialog_lat_str = dialog_lat.getText().toString();
-
-                if (TextUtils.isEmpty(dialog_lng_str) || TextUtils.isEmpty(dialog_lat_str)) {
-                    GoUtils.DisplayToast(MainActivity.this,getResources().getString(R.string.app_error_input));
-                } else {
-                    double dialog_lng_double = Double.parseDouble(dialog_lng_str);
-                    double dialog_lat_double = Double.parseDouble(dialog_lat_str);
-
-                    if (dialog_lng_double > 180.0 || dialog_lng_double < -180.0) {
-                        GoUtils.DisplayToast(MainActivity.this,  getResources().getString(R.string.app_error_longitude));
-                    } else {
-                        if (dialog_lat_double > 90.0 || dialog_lat_double < -90.0) {
-                            GoUtils.DisplayToast(MainActivity.this,  getResources().getString(R.string.app_error_latitude));
-                        } else {
-                            if (rbBD.isChecked()) {
-                                mMarkLatLngMap = new LatLng(dialog_lat_double, dialog_lng_double);
-                            } else {
-                                double[] bdLonLat = MapUtils.wgs2bd09(dialog_lat_double, dialog_lng_double);
-                                mMarkLatLngMap = new LatLng(bdLonLat[1], bdLonLat[0]);
-                            }
-                            mMarkName = "手动输入的坐标";
-
-                            markMap();
-
-                            MapStatusUpdate mapstatusupdate = MapStatusUpdateFactory.newLatLng(mMarkLatLngMap);
-                            mBaiduMap.setMapStatus(mapstatusupdate);
-
-                            dialog.dismiss();
-                        }
+                try {
+                    double longitude = InputUtils.parseFiniteDouble(dialog_lng.getText().toString());
+                    double latitude = InputUtils.parseFiniteDouble(dialog_lat.getText().toString());
+                    if (longitude < -180 || longitude > 180) {
+                        GoUtils.DisplayToast(this, getString(R.string.app_error_longitude));
+                        return;
                     }
+                    if (latitude < -90 || latitude > 90) {
+                        GoUtils.DisplayToast(this, getString(R.string.app_error_latitude));
+                        return;
+                    }
+                    if (rbBD.isChecked()) {
+                        mMarkLatLngMap = new LatLng(latitude, longitude);
+                    } else {
+                        double[] bdLonLat = MapUtils.wgs2bd09(longitude, latitude);
+                        mMarkLatLngMap = new LatLng(bdLonLat[1], bdLonLat[0]);
+                        mOriginalMapPoint = mMarkLatLngMap;
+                        mOriginalWgs84 = new double[] {longitude, latitude};
+                    }
+                    mMarkName = "手动输入的坐标";
+                    markMap();
+                    mBaiduMap.setMapStatus(MapStatusUpdateFactory.newLatLng(mMarkLatLngMap));
+                    dialog.dismiss();
+                } catch (NumberFormatException e) {
+                    GoUtils.DisplayToast(this, getString(R.string.app_error_input));
                 }
             });
 
@@ -796,15 +1019,13 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
     }
 
     private void resetMap() {
+        if (!mHasValidLocation) {
+            GoUtils.DisplayToast(this, getString(R.string.app_location_unavailable));
+            return;
+        }
         mBaiduMap.clear();
         mMarkLatLngMap = null;
-
-        MyLocationData locData = new MyLocationData.Builder()
-                .latitude(mCurrentLat)
-                .longitude(mCurrentLon)
-                .direction(mCurrentDirection)
-                .build();
-        mBaiduMap.setMyLocationData(locData);
+        renderCurrentLocation();
 
         MapStatus.Builder builder = new MapStatus.Builder();
         builder.target(new LatLng(mCurrentLat, mCurrentLon)).zoom(18.0f);
@@ -812,25 +1033,36 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
     }
 
     // 在地图上显示位置
-    public static boolean showLocation(String name, String bd09Longitude, String bd09Latitude) {
-        boolean ret = true;
+    public static boolean showLocation(String name, String mapLongitude, String mapLatitude) {
+        return showLocation(name, mapLongitude, mapLatitude, null);
+    }
 
+    public static boolean showLocation(String name, String mapLongitude, String mapLatitude, double[] wgs84) {
         try {
-            if (!bd09Longitude.isEmpty() && !bd09Latitude.isEmpty()) {
-                mMarkName = name;
-                mMarkLatLngMap = new LatLng(Double.parseDouble(bd09Latitude), Double.parseDouble(bd09Longitude));
-                MarkerOptions ooA = new MarkerOptions().position(mMarkLatLngMap).icon(mMapIndicator);
-                mBaiduMap.clear();
-                mBaiduMap.addOverlay(ooA);
-                MapStatusUpdate mapstatusupdate = MapStatusUpdateFactory.newLatLng(mMarkLatLngMap);
-                mBaiduMap.setMapStatus(mapstatusupdate);
+            double longitude = InputUtils.parseFiniteDouble(mapLongitude);
+            double latitude = InputUtils.parseFiniteDouble(mapLatitude);
+            if (mBaiduMap == null || !MapUtils.isValidCoordinate(longitude, latitude)
+                    || (wgs84 != null && (wgs84.length != 2 || !MapUtils.isValidCoordinate(wgs84[0], wgs84[1])))) {
+                return false;
             }
-        } catch (Exception e) {
-            ret = false;
-            XLog.e("ERROR: showHistoryLocation");
+            mMarkName = name;
+            mMarkLatLngMap = new LatLng(latitude, longitude);
+            mOriginalMapPoint = mMarkLatLngMap;
+            mOriginalWgs84 = wgs84 == null ? MapUtils.bd2wgs(longitude, latitude) : wgs84.clone();
+            mBaiduMap.clear();
+            mBaiduMap.addOverlay(new MarkerOptions().position(mMarkLatLngMap).icon(mMapIndicator));
+            mBaiduMap.setMapStatus(MapStatusUpdateFactory.newLatLng(mMarkLatLngMap));
+            return true;
+        } catch (IllegalArgumentException e) {
+            XLog.e("Invalid history coordinates", e);
+            return false;
         }
+    }
 
-        return ret;
+    private static double[] selectedWgs84() {
+        return mMarkLatLngMap == mOriginalMapPoint && mOriginalWgs84 != null
+                ? mOriginalWgs84.clone()
+                : MapUtils.bd2wgs(mMarkLatLngMap.longitude, mMarkLatLngMap.latitude);
     }
 
     private void initGoBtn() {
@@ -844,10 +1076,16 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
             GoUtils.DisplayToast(this, getString(R.string.key_point_missing));
             return;
         }
+        if (mPendingRequestId != 0) {
+            GoUtils.DisplayToast(this, getString(R.string.app_service_starting));
+            return;
+        }
 
         mMarkName = TextUtils.isEmpty(keyPoint.name) ? getString(R.string.key_point_name) : keyPoint.name;
         LatLng target = new LatLng(keyPoint.latitude, keyPoint.longitude);
         mMarkLatLngMap = target;
+        mOriginalMapPoint = null;
+        mOriginalWgs84 = null;
         isFirstLoc = false;
         MapStatus status = new MapStatus.Builder().target(target).zoom(18.0f).build();
         mBaiduMap.setMapStatus(MapStatusUpdateFactory.newMapStatus(status));
@@ -857,73 +1095,183 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
             return;
         }
 
-        applyGoLocation();
-        mBaiduMap.addOverlay(new MarkerOptions().position(target).icon(mMapIndicator));
-        Snackbar.make(v, R.string.key_point_location_ok, Snackbar.LENGTH_SHORT).show();
+        submitMockLocation(true);
     }
 
-    private void applyGoLocation() {
-        Intent serviceGoIntent = new Intent(MainActivity.this, ServiceGo.class);
-        double[] latLng = MapUtils.bd2wgs(mMarkLatLngMap.longitude, mMarkLatLngMap.latitude);
-        serviceGoIntent.putExtra(LNG_MSG_ID, latLng[0]);
-        serviceGoIntent.putExtra(LAT_MSG_ID, latLng[1]);
-        double alt = Double.parseDouble(sharedPreferences.getString("setting_altitude", "55.0"));
-        serviceGoIntent.putExtra(ALT_MSG_ID, alt);
+    private double getConfiguredAltitude() {
+        try {
+            return InputUtils.parseFiniteDouble(sharedPreferences.getString("setting_altitude", "55.0"));
+        } catch (NumberFormatException e) {
+            return ServiceGo.DEFAULT_ALT;
+        }
+    }
 
-        startForegroundService(serviceGoIntent);
-        XLog.d("startForegroundService: ServiceGo");
+    private void preparePendingPosition(boolean starting, boolean keyPoint) {
+        mPendingRequestId = SystemClock.elapsedRealtimeNanos();
+        mPendingMapPoint = mMarkLatLngMap;
+        mPendingWgs84 = selectedWgs84();
+        mPendingName = mMarkName;
+        mPendingStart = starting;
+        mPendingKeyPoint = keyPoint;
+    }
 
-        isMockServStart = true;
-        mButtonStart.setImageResource(R.drawable.ic_fly);
-        recordCurrentLocation(mMarkLatLngMap.longitude, mMarkLatLngMap.latitude);
-        mBaiduMap.clear();
-        mMarkLatLngMap = null;
+    private void clearPendingPosition() {
+        mPendingRequestId = 0;
+        mPendingMapPoint = null;
+        mPendingWgs84 = null;
+        mPendingName = null;
+        mPendingStart = false;
+        mPendingKeyPoint = false;
+    }
+
+    private void releaseServiceBinding() {
+        if (mServiceBinder != null) {
+            mServiceBinder.clearListener(mServiceListener);
+            mServiceBinder = null;
+        }
+        if (isServiceBound) {
+            unbindService(mConnection);
+            isServiceBound = false;
+        }
+    }
+
+    private boolean startGoLocation() {
+        releaseServiceBinding();
+        Intent intent = new Intent(this, ServiceGo.class);
+        intent.putExtra(LNG_MSG_ID, mPendingWgs84[0]);
+        intent.putExtra(LAT_MSG_ID, mPendingWgs84[1]);
+        intent.putExtra(ALT_MSG_ID, getConfiguredAltitude());
+        intent.putExtra(ServiceGo.REQUEST_ID, mPendingRequestId);
+        try {
+            isMockServStarting = true;
+            updateRealLocationLifecycle();
+            startForegroundService(intent);
+            isServiceBound = bindService(intent, mConnection, BIND_AUTO_CREATE);
+            if (!isServiceBound) {
+                throw new IllegalStateException("Cannot bind location service");
+            }
+            return true;
+        } catch (RuntimeException e) {
+            stopGoLocation();
+            XLog.e("Failed to start location service", e);
+            GoUtils.DisplayToast(this, getString(R.string.app_service_start_error));
+            return false;
+        }
     }
 
     private void stopGoLocation() {
-        Intent serviceGoIntent = new Intent(MainActivity.this, ServiceGo.class);
-        stopService(serviceGoIntent);
-        isMockServStart = false;
+        releaseServiceBinding();
+        stopService(new Intent(this, ServiceGo.class));
+        isMockServStart = isMockServStarting = false;
+        clearPendingPosition();
+        mButtonStart.setImageResource(R.drawable.ic_position);
+        updateRealLocationLifecycle();
+    }
+
+    private void onLocationSessionChanged(ServiceGo.Snapshot snapshot) {
+        if (isDestroyed()) {
+            return;
+        }
+        isMockServStarting = snapshot.status == ServiceGo.Status.STARTING;
+        isMockServStart = snapshot.status == ServiceGo.Status.RUNNING;
+        mButtonStart.setImageResource(isMockServStart ? R.drawable.ic_fly : R.drawable.ic_position);
+        if (isMockServStart && snapshot.position != null) {
+            MockLocationEngine.Position position = snapshot.position;
+            double[] mapPosition = MapUtils.wgs2bd09(position.longitude, position.latitude);
+            boolean firstPosition = !mHasValidLocation;
+            mCurrentLon = mapPosition[0];
+            mCurrentLat = mapPosition[1];
+            mCurrentAccuracy = ServiceGo.GPS_ACCURACY_METERS;
+            mCurrentDirection = (float) position.bearing;
+            mHasValidLocation = true;
+            isFirstLoc = false;
+            renderCurrentLocation();
+            if (firstPosition && mResumed) {
+                mBaiduMap.setMapStatus(MapStatusUpdateFactory.newLatLngZoom(
+                        new LatLng(mCurrentLat, mCurrentLon), 18.0f));
+            }
+            if (mPendingRequestId != 0 && snapshot.requestId == mPendingRequestId
+                    && mPendingMapPoint != null && mPendingWgs84 != null) {
+                // Persist/report a destination only after both providers accepted it.
+                recordCurrentLocation(mPendingMapPoint, mPendingWgs84, mPendingName);
+                int message = mPendingKeyPoint ? R.string.key_point_location_ok
+                        : (mPendingStart ? R.string.app_service_started : R.string.app_location_ok);
+                GoUtils.DisplayToast(this, getString(message));
+                if (mMarkLatLngMap != null && mMarkLatLngMap.latitude == mPendingMapPoint.latitude
+                        && mMarkLatLngMap.longitude == mPendingMapPoint.longitude) {
+                    mBaiduMap.clear();
+                    mMarkLatLngMap = null;
+                }
+                clearPendingPosition();
+            } else if (mPendingRequestId != 0 && snapshot.requestId > mPendingRequestId) {
+                // A newer destination superseded this request.
+                clearPendingPosition();
+            }
+        } else if (snapshot.status == ServiceGo.Status.FAILED || snapshot.status == ServiceGo.Status.STOPPED) {
+            clearPendingPosition();
+            if (snapshot.status == ServiceGo.Status.FAILED) {
+                GoUtils.DisplayToast(this, getString(snapshot.errorMessage));
+            }
+            releaseServiceBinding();
+        }
+        updateRealLocationLifecycle();
     }
 
     private boolean canStartGoLocation() {
+        if (!GoUtils.hasLocationPermission(this)) {
+            GoUtils.DisplayToast(this, getString(R.string.app_error_permission));
+            return false;
+        }
         if (!GoUtils.isGpsOpened(this)) {
             GoUtils.showEnableGpsDialog(this);
             return false;
         }
-        if (!isMockServStart && !GoUtils.isAllowMockLocation(this)) {
+        if (!GoUtils.isAllowMockLocation(this)) {
             GoUtils.showEnableMockLocationDialog(this);
             XLog.e("无模拟位置权限!");
+            return false;
+        }
+        if (isMockServStart && mServiceBinder == null) {
+            GoUtils.DisplayToast(this, getString(R.string.app_service_starting));
             return false;
         }
         return true;
     }
 
-    private void doGoLocation(View v) {
-        if (isMockServStart && mMarkLatLngMap == null) {
+    private void submitMockLocation(boolean keyPoint) {
+        try {
+            preparePendingPosition(!isMockServStart, keyPoint);
+            if (isMockServStart) {
+                mServiceBinder.setPosition(mPendingWgs84[0], mPendingWgs84[1],
+                        getConfiguredAltitude(), mPendingRequestId);
+            } else if (startGoLocation()) {
+                GoUtils.DisplayToast(this, getString(R.string.app_service_starting));
+            }
+        } catch (IllegalArgumentException e) {
+            clearPendingPosition();
+            GoUtils.DisplayToast(this, getString(R.string.app_error_input));
+            XLog.e("Invalid target position", e);
+        }
+    }
+
+    private void doGoLocation(View view) {
+        if ((isMockServStart && mMarkLatLngMap == null) || isMockServStarting) {
             stopGoLocation();
-            mButtonStart.setImageResource(R.drawable.ic_position);
-            Snackbar.make(v, "模拟位置已终止", Snackbar.LENGTH_LONG).show();
+            Snackbar.make(view, R.string.app_service_stopped, Snackbar.LENGTH_LONG).show();
             return;
         }
-        if (!GoUtils.isNetworkAvailable(this)) {
-            GoUtils.DisplayToast(this, getString(R.string.app_error_network));
+        if (mPendingRequestId != 0) {
+            GoUtils.DisplayToast(this, getString(R.string.app_service_starting));
+            return;
+        }
+        if (mMarkLatLngMap == null) {
+            GoUtils.DisplayToast(this, getString(R.string.app_error_location));
             return;
         }
         if (!canStartGoLocation()) {
             return;
         }
-        if (mMarkLatLngMap == null) {
-            Snackbar.make(v, "请先点击地图位置或者搜索位置", Snackbar.LENGTH_LONG).show();
-            return;
-        }
-
-        boolean wasRunning = isMockServStart;
-        applyGoLocation();
-        Snackbar.make(v, wasRunning ? "已传送到新位置" : "模拟位置已启动", Snackbar.LENGTH_LONG).show();
-        if (GoUtils.isWifiEnabled(this)) {
-            GoUtils.showDisableWifiDialog(this);
-        }
+        submitMockLocation(false);
     }
 
     /*============================== 历史记录 相关 ==============================*/
@@ -968,74 +1316,65 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
     }
 
     // 记录请求的位置信息
-    private void recordCurrentLocation(double lng, double lat) {
-        String locationName = mMarkName;
-        //参数坐标系：bd09
-        final String safeCode = BuildConfig.MAPS_SAFE_CODE;
-        final String ak = sharedPreferences.getString("setting_map_key", BuildConfig.MAPS_API_KEY);
-        double[] latLng = MapUtils.bd2wgs(lng, lat);
-        //bd09坐标的位置信息
-        String mapApiUrl = "https://api.map.baidu.com/reverse_geocoding/v3/?ak=" + ak + "&output=json&coordtype=bd09ll" + "&location=" + lat + "," + lng + "&mcode=" + safeCode;
+    private void recordCurrentLocation(LatLng mapPosition, double[] wgs84, String label) {
+        double lng = mapPosition.longitude;
+        double lat = mapPosition.latitude;
+        final String longitude = String.valueOf(wgs84[0]);
+        final String latitude = String.valueOf(wgs84[1]);
+        final String name = TextUtils.isEmpty(label)
+                ? getString(R.string.history_location_default_name) : label;
+        // Save the selection before requesting an address so network failures never lose history.
+        ContentValues values = new ContentValues();
+        values.put(DataBaseHistoryLocation.DB_COLUMN_LOCATION, name);
+        values.put(DataBaseHistoryLocation.DB_COLUMN_LONGITUDE_WGS84, longitude);
+        values.put(DataBaseHistoryLocation.DB_COLUMN_LATITUDE_WGS84, latitude);
+        values.put(DataBaseHistoryLocation.DB_COLUMN_TIMESTAMP, System.currentTimeMillis() / 1000);
+        values.put(DataBaseHistoryLocation.DB_COLUMN_LONGITUDE_CUSTOM, String.valueOf(lng));
+        values.put(DataBaseHistoryLocation.DB_COLUMN_LATITUDE_CUSTOM, String.valueOf(lat));
+        if (!DataBaseHistoryLocation.saveHistoryLocation(mLocationHistoryDB, values)) {
+            return;
+        }
 
-        okhttp3.Request request = new okhttp3.Request.Builder().url(mapApiUrl).get().build();
-        final Call call = mOkHttpClient.newCall(request);
-        call.enqueue(new Callback() {
+        final Context appContext = getApplicationContext();
+        String ak = sharedPreferences.getString("setting_map_key", BuildConfig.MAPS_API_KEY);
+        if (!GoUtils.isNetworkAvailable(this)) {
+            return;
+        }
+        String coordinateType = MapUtils.usesBaiduCoordinates(lng, lat) ? "bd09ll" : "wgs84";
+        String url = "https://api.map.baidu.com/reverse_geocoding/v3/?ak=" + ak
+                + "&output=json&coordtype=" + coordinateType + "&location=" + lat + "," + lng
+                + "&mcode=" + BuildConfig.MAPS_SAFE_CODE;
+        okhttp3.Request request = new okhttp3.Request.Builder().url(url).get().build();
+        mOkHttpClient.newCall(request).enqueue(new Callback() {
             @Override
             public void onFailure(@NonNull Call call, @NonNull IOException e) {
-                //http 请求失败
-                XLog.e("HTTP: HTTP GET FAILED");
-                //插表参数
-                ContentValues contentValues = new ContentValues();
-                contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LOCATION, locationName);
-                contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LONGITUDE_WGS84, String.valueOf(latLng[0]));
-                contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LATITUDE_WGS84, String.valueOf(latLng[1]));
-                contentValues.put(DataBaseHistoryLocation.DB_COLUMN_TIMESTAMP, System.currentTimeMillis() / 1000);
-                contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LONGITUDE_CUSTOM, Double.toString(lng));
-                contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LATITUDE_CUSTOM, Double.toString(lat));
-
-                DataBaseHistoryLocation.saveHistoryLocation(mLocationHistoryDB, contentValues);
+                if (!call.isCanceled()) {
+                    XLog.e("Failed to resolve history address", e);
+                }
             }
 
             @Override
-            public void onResponse(@NonNull Call call, @NonNull Response response) throws IOException {
-                ResponseBody responseBody = response.body();
-                if (responseBody != null) {
-                    String resp = responseBody.string();
-                    try {
-                        JSONObject getRetJson = new JSONObject(resp);
-
-                        if (Integer.parseInt(getRetJson.getString("status")) == 0) { // 位置获取成功
-                            JSONObject posInfoJson = getRetJson.getJSONObject("result");
-                            String formatted_address = posInfoJson.getString("formatted_address");
-                            ContentValues contentValues = new ContentValues();
-                            contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LOCATION, formatted_address);
-                            contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LONGITUDE_WGS84, String.valueOf(latLng[0]));
-                            contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LATITUDE_WGS84, String.valueOf(latLng[1]));
-                            contentValues.put(DataBaseHistoryLocation.DB_COLUMN_TIMESTAMP, System.currentTimeMillis() / 1000);
-                            contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LONGITUDE_CUSTOM, Double.toString(lng));
-                            contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LATITUDE_CUSTOM, Double.toString(lat));
-                            DataBaseHistoryLocation.saveHistoryLocation(mLocationHistoryDB, contentValues);
-                        } else {
-                            ContentValues contentValues = new ContentValues();
-                            contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LOCATION, locationName == null ? getRetJson.getString("message") : locationName);
-                            contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LONGITUDE_WGS84, String.valueOf(latLng[0]));
-                            contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LATITUDE_WGS84, String.valueOf(latLng[1]));
-                            contentValues.put(DataBaseHistoryLocation.DB_COLUMN_TIMESTAMP, System.currentTimeMillis() / 1000);
-                            contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LONGITUDE_CUSTOM, Double.toString(lng));
-                            contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LATITUDE_CUSTOM, Double.toString(lat));
-                            DataBaseHistoryLocation.saveHistoryLocation(mLocationHistoryDB, contentValues);
-                        }
-                    } catch (JSONException e) {
-                        XLog.e("JSON: resolve json error");
-                        ContentValues contentValues = new ContentValues();
-                        contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LOCATION, locationName == null ? getString(R.string.history_location_default_name) : locationName);
-                        contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LONGITUDE_WGS84, String.valueOf(latLng[0]));
-                        contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LATITUDE_WGS84, String.valueOf(latLng[1]));
-                        contentValues.put(DataBaseHistoryLocation.DB_COLUMN_TIMESTAMP, System.currentTimeMillis() / 1000);
-                        contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LONGITUDE_CUSTOM, Double.toString(lng));
-                        contentValues.put(DataBaseHistoryLocation.DB_COLUMN_LATITUDE_CUSTOM, Double.toString(lat));
-                        DataBaseHistoryLocation.saveHistoryLocation(mLocationHistoryDB, contentValues);
+            public void onResponse(@NonNull Call call, @NonNull Response response) {
+                try (Response closeableResponse = response) {
+                    ResponseBody body = closeableResponse.body();
+                    if (!closeableResponse.isSuccessful() || body == null) {
+                        return;
                     }
+                    JSONObject result = new JSONObject(body.string());
+                    if (result.optInt("status", -1) != 0) {
+                        return;
+                    }
+                    String address = result.getJSONObject("result").optString("formatted_address");
+                    if (TextUtils.isEmpty(address)) {
+                        return;
+                    }
+                    // Use an independently owned connection; the Activity may already be destroyed.
+                    try (DataBaseHistoryLocation helper = new DataBaseHistoryLocation(appContext)) {
+                        DataBaseHistoryLocation.updateResolvedAddress(
+                                helper.getWritableDatabase(), longitude, latitude, address);
+                    }
+                } catch (IOException | JSONException | RuntimeException e) {
+                    XLog.e("Failed to update history address", e);
                 }
             }
         });
@@ -1202,8 +1541,10 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
     }
 
     private void saveFavoriteLocation(String location, double longitude, double latitude) {
+        double[] original = mMarkLatLngMap != null && mMarkLatLngMap.longitude == longitude
+                && mMarkLatLngMap.latitude == latitude ? selectedWgs84() : MapUtils.bd2wgs(longitude, latitude);
         boolean saved = DataBaseHistoryLocation.saveLocation(
-                mLocationHistoryDB, location, longitude, latitude, true);
+                mLocationHistoryDB, location, longitude, latitude, true, original);
         GoUtils.DisplayToast(this, getResources().getString(
                 saved ? R.string.search_favorite_ok : R.string.search_favorite_error));
     }
@@ -1230,85 +1571,77 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
 
     /*============================== 更新 相关 ==============================*/
     private void initUpdateVersion() {
-        mDownloadManager =(DownloadManager) MainActivity.this.getSystemService(DOWNLOAD_SERVICE);
-
-        // 用于监听下载完成后，转到安装界面
+        mDownloadManager = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+        mDownloadId = sharedPreferences.getLong(UPDATE_DOWNLOAD_ID, -1);
+        mUpdateFilename = sharedPreferences.getString(UPDATE_DOWNLOAD_FILENAME, null);
         mDownloadBdRcv = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                installNewVersion();
+                if (DownloadManager.ACTION_DOWNLOAD_COMPLETE.equals(intent.getAction())
+                        && mDownloadId > 0
+                        && intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1) == mDownloadId) {
+                    installNewVersion();
+                }
             }
         };
-        registerReceiver(mDownloadBdRcv, new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE));
+        IntentFilter downloadFilter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(mDownloadBdRcv, downloadFilter, RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(mDownloadBdRcv, downloadFilter);
+        }
     }
 
+    // Only the navigation menu invokes this method; app startup does not check or show updates.
     private void checkUpdateVersion() {
-        String mapApiUrl = "https://api.github.com/repos/zcshou/gogogo/releases/latest";
-
-        okhttp3.Request request = new okhttp3.Request.Builder().url(mapApiUrl).get().build();
-        final Call call = mOkHttpClient.newCall(request);
-        call.enqueue(new Callback() {
+        if (mUpdateCheckInFlight || (mUpdateDialog != null && mUpdateDialog.isShowing())
+                || isFinishing() || isDestroyed()) {
+            return;
+        }
+        mUpdateCheckInFlight = true;
+        okhttp3.Request request = new okhttp3.Request.Builder()
+                .url("https://api.github.com/repos/zcshou/gogogo/releases/latest").get().build();
+        mOkHttpClient.newCall(request).enqueue(new Callback() {
             @Override
             public void onFailure(@NonNull Call call, @NonNull IOException e) {
-                XLog.i("更新检测失败");
+                runOnUiThread(() -> {
+                    mUpdateCheckInFlight = false;
+                    if (!call.isCanceled() && !isFinishing() && !isDestroyed()) {
+                        GoUtils.DisplayToast(MainActivity.this, getString(R.string.update_check_failed));
+                    }
+                });
             }
 
             @Override
-            public void onResponse(@NonNull Call call, @NonNull okhttp3.Response response) throws IOException {
-                ResponseBody responseBody = response.body();
-                if (responseBody != null) {
-                    String resp = responseBody.string();
-                    // 注意，该请求在子线程，不能直接操作界面
+            public void onResponse(@NonNull Call call, @NonNull Response response) {
+                try (Response closeableResponse = response) {
+                    ResponseBody body = closeableResponse.body();
+                    if (!closeableResponse.isSuccessful() || body == null) {
+                        throw new IOException("Invalid update response");
+                    }
+                    JSONObject release = new JSONObject(body.string());
                     runOnUiThread(() -> {
+                        mUpdateCheckInFlight = false;
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
                         try {
-                            JSONObject getRetJson = new JSONObject(resp);
-                            String curVersion = GoUtils.getVersionName(MainActivity.this);
-
-                            if (curVersion != null
-                                    && (!getRetJson.getString("name").contains(curVersion)
-                                    || !getRetJson.getString("tag_name").contains(curVersion))) {
-                                final android.app.AlertDialog alertDialog = new android.app.AlertDialog.Builder(MainActivity.this).create();
-                                alertDialog.show();
-                                alertDialog.setCancelable(false);
-                                Window window = alertDialog.getWindow();
-                                if (window != null) {
-                                    window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);      // 防止出现闪屏
-                                    window.setContentView(R.layout.update);
-                                    window.setGravity(Gravity.CENTER);
-                                    window.setWindowAnimations(R.style.DialogAnimFadeInFadeOut);
-
-                                    TextView updateTitle = window.findViewById(R.id.update_title);
-                                    updateTitle.setText(getRetJson.getString("name"));
-                                    TextView updateTime = window.findViewById(R.id.update_time);
-                                    updateTime.setText(getRetJson.getString("created_at"));
-                                    TextView updateCommit = window.findViewById(R.id.update_commit);
-                                    updateCommit.setText(getRetJson.getString("target_commitish"));
-
-                                    TextView updateContent = window.findViewById(R.id.update_content);
-                                    final Markwon markwon = Markwon.create(MainActivity.this);
-                                    markwon.setMarkdown(updateContent, getRetJson.getString("body"));
-
-                                    Button updateCancel = window.findViewById(R.id.update_ignore);
-                                    updateCancel.setOnClickListener(v -> alertDialog.cancel());
-
-                                    /* 这里用来保存下载地址 */
-                                    JSONArray jsonArray = new JSONArray(getRetJson.getString("assets"));
-                                    JSONObject jsonObject = jsonArray.getJSONObject(0);
-                                    String download_url = jsonObject.getString("browser_download_url");
-                                    mUpdateFilename = jsonObject.getString("name");
-
-                                    Button updateAgree = window.findViewById(R.id.update_agree);
-                                    updateAgree.setOnClickListener(v -> {
-                                        alertDialog.cancel();
-                                        GoUtils.DisplayToast(MainActivity.this, getResources().getString(R.string.update_downloading));
-                                        downloadNewVersion(download_url);
-                                    });
-                                }
+                            if (VersionUtils.isNewerVersion(release.getString("tag_name"), BuildConfig.VERSION_NAME)) {
+                                showUpdateDialog(release);
                             } else {
-                                GoUtils.DisplayToast(MainActivity.this, getResources().getString(R.string.update_last));
+                                GoUtils.DisplayToast(MainActivity.this, getString(R.string.update_last));
                             }
-                        } catch (JSONException e) {
-                            XLog.e("ERROR: resolve json");
+                        } catch (JSONException | IllegalArgumentException e) {
+                            XLog.e("Invalid release metadata", e);
+                            GoUtils.DisplayToast(MainActivity.this, getString(R.string.update_check_failed));
+                        }
+                    });
+                } catch (IOException | JSONException e) {
+                    XLog.e("Update check failed", e);
+                    runOnUiThread(() -> {
+                        mUpdateCheckInFlight = false;
+                        if (!isFinishing() && !isDestroyed()) {
+                            GoUtils.DisplayToast(MainActivity.this, getString(R.string.update_check_failed));
                         }
                     });
                 }
@@ -1316,46 +1649,169 @@ public class MainActivity extends BaseActivity implements SensorEventListener {
         });
     }
 
-    private void downloadNewVersion(String url) {
-        if (mDownloadManager == null) {
-            return;
-        }
-
-        DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
-        request.setAllowedOverRoaming(false);
-        request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-        request.setTitle(GoUtils.getAppName(this));
-        request.setDescription("正在下载新版本...");
-        request.setMimeType("application/vnd.android.package-archive");
-
-        // DownloadManager不会覆盖已有的同名文件，需要自己来删除已存在的文件
-        File file = new File(getExternalFilesDir("Updates"), mUpdateFilename);
-        if (file.exists()) {
-            if(!file.delete()) {
-                return;
+    private JSONObject findUpdateAsset(JSONArray assets) throws JSONException {
+        JSONObject fallback = null;
+        for (int i = 0; i < assets.length(); i++) {
+            JSONObject asset = assets.getJSONObject(i);
+            String name = asset.optString("name").toLowerCase(java.util.Locale.ROOT);
+            if (!name.endsWith(".apk") || name.contains("debug")) {
+                continue;
+            }
+            if (name.contains("arm64-v8a")) {
+                return asset;
+            }
+            if (!name.contains("x86") && !name.contains("armeabi") && fallback == null) {
+                fallback = asset;
             }
         }
-        request.setDestinationUri(Uri.fromFile(file));
+        return fallback;
+    }
 
-        mDownloadId = mDownloadManager.enqueue(request);
+    private void showUpdateDialog(JSONObject release) throws JSONException {
+        JSONObject asset = findUpdateAsset(release.getJSONArray("assets"));
+        if (asset == null) {
+            GoUtils.DisplayToast(this, getString(R.string.update_check_failed));
+            return;
+        }
+        String downloadUrl = asset.getString("browser_download_url");
+        String filename = asset.getString("name");
+        final android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this).create();
+        mUpdateDialog = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            if (mUpdateDialog == dialog) {
+                mUpdateDialog = null;
+            }
+        });
+        dialog.show();
+        Window window = dialog.getWindow();
+        if (window == null) {
+            dialog.dismiss();
+            return;
+        }
+        window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        window.setContentView(R.layout.update);
+        window.setGravity(Gravity.CENTER);
+        window.setWindowAnimations(R.style.DialogAnimFadeInFadeOut);
+
+        ((TextView) window.findViewById(R.id.update_title)).setText(
+                release.optString("name", release.getString("tag_name")));
+        ((TextView) window.findViewById(R.id.update_time)).setText(release.optString("published_at"));
+        ((TextView) window.findViewById(R.id.update_commit)).setText(release.optString("target_commitish"));
+        TextView content = window.findViewById(R.id.update_content);
+        Markwon.create(this).setMarkdown(content, release.optString("body"));
+        window.findViewById(R.id.update_ignore).setOnClickListener(v -> dialog.dismiss());
+        window.findViewById(R.id.update_agree).setOnClickListener(v -> {
+            dialog.dismiss();
+            downloadNewVersion(downloadUrl, filename);
+        });
+    }
+
+    private int getUpdateDownloadStatus() {
+        if (mDownloadManager == null || mDownloadId <= 0) {
+            return -1;
+        }
+        try (Cursor cursor = mDownloadManager.query(new DownloadManager.Query().setFilterById(mDownloadId))) {
+            return cursor != null && cursor.moveToFirst()
+                    ? cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) : -1;
+        } catch (RuntimeException e) {
+            XLog.e("Failed to query update download", e);
+            return -1;
+        }
+    }
+
+    private void downloadNewVersion(String url, String filename) {
+        if (mDownloadManager == null || TextUtils.isEmpty(filename)
+                || !filename.equals(new File(filename).getName()) || filename.contains("\\")
+                || !filename.toLowerCase(java.util.Locale.ROOT).endsWith(".apk")) {
+            GoUtils.DisplayToast(this, getString(R.string.update_download_failed));
+            return;
+        }
+        int status = getUpdateDownloadStatus();
+        if (status == DownloadManager.STATUS_PENDING || status == DownloadManager.STATUS_RUNNING
+                || status == DownloadManager.STATUS_PAUSED) {
+            GoUtils.DisplayToast(this, getString(R.string.update_download_in_progress));
+            return;
+        }
+        File completedDirectory = getExternalFilesDir("Updates");
+        if (status == DownloadManager.STATUS_SUCCESSFUL && filename.equals(mUpdateFilename)
+                && completedDirectory != null && new File(completedDirectory, filename).isFile()
+                && mDownloadManager.getUriForDownloadedFile(mDownloadId) != null) {
+            installNewVersion();
+            return;
+        }
+        try {
+            File directory = getExternalFilesDir("Updates");
+            if (directory == null) {
+                throw new IOException("Update storage unavailable");
+            }
+            File file = new File(directory, filename);
+            if (mDownloadId > 0) {
+                mDownloadManager.remove(mDownloadId);
+                clearUpdateDownload();
+            }
+            if (file.exists() && !file.delete()) {
+                throw new IOException("Cannot replace update file");
+            }
+            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url))
+                    .setAllowedOverRoaming(false)
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    .setTitle(GoUtils.getAppName(this))
+                    .setDescription(getString(R.string.update_downloading))
+                    .setMimeType("application/vnd.android.package-archive")
+                    .setDestinationUri(Uri.fromFile(file));
+            mDownloadId = mDownloadManager.enqueue(request);
+            mUpdateFilename = filename;
+            sharedPreferences.edit().putLong(UPDATE_DOWNLOAD_ID, mDownloadId)
+                    .putString(UPDATE_DOWNLOAD_FILENAME, filename).apply();
+            GoUtils.DisplayToast(this, getString(R.string.update_downloading));
+        } catch (IOException | RuntimeException e) {
+            XLog.e("Failed to download update", e);
+            GoUtils.DisplayToast(this, getString(R.string.update_download_failed));
+        }
+    }
+
+    private void clearUpdateDownload() {
+        mDownloadId = -1;
+        mUpdateFilename = null;
+        sharedPreferences.edit().remove(UPDATE_DOWNLOAD_ID).remove(UPDATE_DOWNLOAD_FILENAME).apply();
     }
 
     private void installNewVersion() {
-        Intent install = new Intent(Intent.ACTION_VIEW);
-        Uri downloadFileUri = mDownloadManager.getUriForDownloadedFile(mDownloadId);
-        File file = new File(getExternalFilesDir("Updates"), mUpdateFilename);
-        if (downloadFileUri != null) {
-            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-            // 在Broadcast中启动活动需要添加Intent.FLAG_ACTIVITY_NEW_TASK
-            install.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);    //添加这一句表示对目标应用临时授权该Uri所代表的文件
-            install.addCategory("android.intent.category.DEFAULT");
-            install.setDataAndType(ShareUtils.getUriFromFile(MainActivity.this, file), "application/vnd.android.package-archive");
+        if (mDownloadId <= 0 || TextUtils.isEmpty(mUpdateFilename) || mInstallPermissionPending) {
+            return;
+        }
+        if (getUpdateDownloadStatus() != DownloadManager.STATUS_SUCCESSFUL) {
+            GoUtils.DisplayToast(this, getString(R.string.update_download_failed));
+            return;
+        }
+        File directory = getExternalFilesDir("Updates");
+        if (directory == null || !mUpdateFilename.equals(new File(mUpdateFilename).getName())
+                || mUpdateFilename.contains("\\")) {
+            GoUtils.DisplayToast(this, getString(R.string.update_download_failed));
+            return;
+        }
+        File file = new File(directory, mUpdateFilename);
+        if (!file.isFile() || mDownloadManager.getUriForDownloadedFile(mDownloadId) == null) {
+            GoUtils.DisplayToast(this, getString(R.string.update_download_failed));
+            return;
+        }
+        try {
+            if (!getPackageManager().canRequestPackageInstalls()) {
+                mInstallPermissionPending = true;
+                GoUtils.DisplayToast(this, getString(R.string.update_install_permission_required));
+                mInstallPermissionLauncher.launch(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName())));
+                return;
+            }
+            Intent install = new Intent(Intent.ACTION_VIEW)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    .setDataAndType(ShareUtils.getUriFromFile(this, file), "application/vnd.android.package-archive");
             startActivity(install);
-        } else {
-            Intent intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()));
-            intent.addCategory("android.intent.category.DEFAULT");
-            startActivity(intent);
+            clearUpdateDownload();
+        } catch (RuntimeException e) {
+            mInstallPermissionPending = false;
+            XLog.e("Failed to open update installer", e);
+            GoUtils.DisplayToast(this, getString(R.string.update_install_failed));
         }
     }
 }

@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
+import android.os.Build;
 import android.text.Spannable;
 import android.text.SpannableStringBuilder;
 import android.text.TextPaint;
@@ -37,6 +38,7 @@ public class WelcomeActivity extends AppCompatActivity {
     private static final int SDK_PERMISSION_REQUEST = 127;
 
     private SharedPreferences preferences;
+    private boolean permissionRequestInFlight;
     private CheckBox checkBox;
     private boolean mAgreement;
     private boolean mPrivacy;
@@ -53,10 +55,10 @@ public class WelcomeActivity extends AppCompatActivity {
         mAgreement = preferences.getBoolean(KEY_ACCEPT_AGREEMENT, false);
         if (!preferences.contains(KEY_ONBOARDING_COMPLETE)) {
             // 旧版本已接受协议并授予定位权限的用户可直接进入主页面。
-            boolean previouslyOnboarded = mAgreement && mPrivacy && hasPreciseLocationPermission();
+            boolean previouslyOnboarded = mAgreement && mPrivacy && hasLocationPermissions();
             preferences.edit().putBoolean(KEY_ONBOARDING_COMPLETE, previouslyOnboarded).apply();
         }
-        if (preferences.getBoolean(KEY_ONBOARDING_COMPLETE, false)) {
+        if (preferences.getBoolean(KEY_ONBOARDING_COMPLETE, false) && hasLocationPermissions()) {
             openMainActivity();
             return;
         }
@@ -91,37 +93,39 @@ public class WelcomeActivity extends AppCompatActivity {
     @Override
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == SDK_PERMISSION_REQUEST && !hasPreciseLocationPermission()) {
-            GoUtils.DisplayToast(this, getString(R.string.app_error_permission));
+        if (requestCode == SDK_PERMISSION_REQUEST) {
+            permissionRequestInFlight = false;
+            // Recheck system state; callbacks can be empty or contain denied optional permissions.
+            if (!hasLocationPermissions()) {
+                GoUtils.DisplayToast(this, getResources().getString(R.string.app_error_permission));
+            }
         }
     }
 
-    private boolean hasPreciseLocationPermission() {
-        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    private boolean hasLocationPermissions() {
+        return GoUtils.hasLocationPermission(this);
     }
 
     private void checkDefaultPermissions() {
-        ArrayList<String> requestedPermissions = new ArrayList<>();
-        if (!hasPreciseLocationPermission()) {
-            requestedPermissions.add(Manifest.permission.ACCESS_FINE_LOCATION);
-            requestedPermissions.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        if (permissionRequestInFlight) {
+            return;
+        }
+        ArrayList<String> requiredPermissions = new ArrayList<>();
+        // 定位精确位置
+        if (!hasLocationPermissions()) {
+            requiredPermissions.add(Manifest.permission.ACCESS_FINE_LOCATION);
+            // Android 12 requires fine and coarse location to be requested together.
+            requiredPermissions.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requiredPermissions.add(Manifest.permission.POST_NOTIFICATIONS);
         }
 
-        /*
-         * 读写权限和电话状态权限非必要权限(建议授予)只会申请一次，用户同意或者禁止，只会弹一次
-         */
-        // 读写权限
-        if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-            requestedPermissions.add(Manifest.permission.READ_EXTERNAL_STORAGE);
-        }
-
-        // 读取电话状态权限
-        if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
-            requestedPermissions.add(Manifest.permission.READ_PHONE_STATE);
-        }
-
-        if (!requestedPermissions.isEmpty()) {
-            requestPermissions(requestedPermissions.toArray(new String[0]), SDK_PERMISSION_REQUEST);
+        // App-owned logs and updates do not require external-storage or phone-state permission.
+        if (!requiredPermissions.isEmpty()) {
+            permissionRequestInFlight = true;
+            requestPermissions(requiredPermissions.toArray(new String[0]), SDK_PERMISSION_REQUEST);
         }
     }
 
@@ -131,17 +135,7 @@ public class WelcomeActivity extends AppCompatActivity {
             return;
         }
 
-        if (!GoUtils.isNetworkAvailable(this)) {
-            GoUtils.DisplayToast(this, getResources().getString(R.string.app_error_network));
-            return;
-        }
-
-        if (!GoUtils.isGpsOpened(this)) {
-            GoUtils.DisplayToast(this, getResources().getString(R.string.app_error_gps));
-            return;
-        }
-
-        if (hasPreciseLocationPermission()) {
+        if (hasLocationPermissions()) {
             preferences.edit().putBoolean(KEY_ONBOARDING_COMPLETE, true).apply();
             openMainActivity();
         } else {
